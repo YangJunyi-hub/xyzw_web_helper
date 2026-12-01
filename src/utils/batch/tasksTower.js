@@ -8,6 +8,24 @@ import { getTowerActId } from "../towerActId.js";
 import { normalizeWeirdTowerMaxClimb } from "../towerClimbLimit.js";
 
 /**
+ * 服务器返回「模块/活动未开启」类错误码。
+ * 这是账号级的永久状态，重试不会改变结果，应直接跳过该账号而不是判为失败。
+ * 200160: 模块未开启
+ */
+const PERMANENT_SKIP_ERROR_CODES = ["200160"];
+
+/**
+ * 判断错误是否为「模块未开启」这类永久不可用状态。
+ * 错误信息格式为 `服务器错误: 200160 - 模块未开启`。
+ * @param {unknown} error - 捕获到的异常
+ * @returns {boolean} true 表示应跳过而非重试
+ */
+function isPermanentSkipError(error) {
+  const msg = String(error?.message || error || "");
+  return PERMANENT_SKIP_ERROR_CODES.some((code) => msg.includes(code));
+}
+
+/**
  * 补领怪异塔未领取的章节通关奖励
  *
  * evoTower.towerId 是层号（如 240 表示已通关第 24 章），rewardTowerId 是已领取到的章号。
@@ -1165,6 +1183,238 @@ export function createTasksTower(deps) {
     message.success("批量使用道具结束");
   };
 
+  // Reward names/descriptions for merge-progress tasks, keyed by task level
+  // (last two digits of taskId). Used for log messages only.
+  const mergeRewardMapping = {
+    2: { name: "短裙手套", reward: "10随机红色碎片" },
+    3: { name: "拽拽菜篮", reward: "2黄金鱼竿" },
+    4: { name: "狂野菜板", reward: "2招募令" },
+    5: { name: "大胃锅", reward: "2珍珠" },
+    6: { name: "幽影茶壶", reward: "5皮肤币" },
+    7: { name: "愤怒面包机", reward: "2珍珠" },
+    8: { name: "惊讶榨汁机", reward: "1四圣宝珠碎片" },
+    9: { name: "动感电饭锅", reward: "5000白玉" },
+    10: { name: "迅捷烤炉", reward: "12珍珠" },
+    11: { name: "至尊打蛋机", reward: "15彩玉" },
+    12: { name: "完美烤炉", reward: "24珍珠" },
+  };
+
+  /**
+   * Run a single merge round against the merge box:
+   * 1. claim finished merge-progress (level) rewards,
+   * 2. merge same-id item pairs on the grid (server auto-merge at level 8+).
+   *
+   * Extracted from batchMergeItems so the combined "use + merge" task can
+   * reuse it to free up grid slots when the board is full.
+   *
+   * @param {string} tokenId - token id
+   * @param {string} tokenName - token display name (for logs)
+   * @returns {Promise<{ok: boolean, merged: boolean, claimed: boolean, unavailable?: boolean, error?: string}>}
+   *   ok          - false when reading or merging failed; never treat a failed
+   *                 command as "nothing to merge"
+   *   merged      - a merge command actually succeeded (real grid progress)
+   *   claimed     - at least one level reward was claimed successfully
+   *   unavailable - the merge module is not open for this role (skip the token)
+   */
+  const runMergeRound = async (tokenId, tokenName) => {
+    const failed = {
+      ok: false,
+      merged: false,
+      claimed: false,
+      error: "获取合成盒子信息失败",
+    };
+    if (shouldStop.value) return { ok: true, merged: false, claimed: false };
+    let claimed = false;
+
+    let infoRes = null;
+    try {
+      infoRes = await tokenStore.sendMessageWithPromise(
+        tokenId,
+        "mergebox_getinfo",
+        { actType: 1 },
+        5000,
+      );
+    } catch (err) {
+      // Module not open for this role: let the caller skip instead of failing.
+      if (isPermanentSkipError(err)) {
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${tokenName} 合成模块未开启`,
+          type: "warning",
+        });
+        return { ...failed, unavailable: true };
+      }
+      // Treat like other commands: a transient failure here should not kill
+      // the whole token; the caller's dead-loop guard handles the fallout.
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `${tokenName} 获取活动信息失败: ${err?.message || err}`,
+        type: "error",
+      });
+      return { ...failed, error: err?.message || String(err) };
+    }
+
+    if (!infoRes || !infoRes.mergeBox) {
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `${tokenName} 返回数据缺少 mergeBox`,
+        type: "warning",
+      });
+      return failed;
+    }
+
+    // Claim finished merge-progress (level) rewards
+    if (infoRes.mergeBox.taskMap) {
+      const taskMap = infoRes.mergeBox.taskMap;
+      const taskClaimMap = infoRes.mergeBox.taskClaimMap || {};
+
+      for (const taskId in taskMap) {
+        if (shouldStop.value) break;
+        if (taskMap[taskId] !== 0 && !taskClaimMap[taskId]) {
+          // Only count/log on success so callers can tell claimed rewards
+          // apart from real grid progress.
+          const claimRes = await tokenStore
+            .sendMessageWithPromise(
+              tokenId,
+              "mergebox_claimmergeprogress",
+              { actType: 1, taskId: Number.parseInt(taskId) },
+              2000,
+            )
+            .catch(() => null);
+          if (claimRes === null) continue;
+
+          const idStr = String(taskId);
+          const lastTwo = Number.parseInt(idStr.slice(-2));
+          const taskInfo = mergeRewardMapping[lastTwo];
+          const taskDesc = taskInfo
+            ? `${lastTwo}级 ${taskInfo.reward ? ` 奖励${taskInfo.reward}` : ""}`
+            : `任务${taskId}`;
+
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 领取合成奖励: ${taskDesc}`,
+            type: "success",
+          });
+          claimed = true;
+          await new Promise((res) => setTimeout(res, 500));
+        }
+      }
+    }
+
+    if (shouldStop.value) return { ok: true, merged: false, claimed };
+
+    // Parse gridMap and merge same-id items pairwise
+    const gridMap = infoRes.mergeBox.gridMap || {};
+    const items = [];
+
+    // Collect all items with gridConfId === 0
+    for (const xStr in gridMap) {
+      for (const yStr in gridMap[xStr]) {
+        const item = gridMap[xStr][yStr];
+        if (
+          isSameGameValue(item.gridConfId, 0) &&
+          item.gridItemId > 0 &&
+          !item.isLock
+        ) {
+          items.push({
+            x: Number.parseInt(xStr),
+            y: Number.parseInt(yStr),
+            id: item.gridItemId,
+          });
+        }
+      }
+    }
+
+    // Group by gridItemId
+    const groupedItems = {};
+    items.forEach((item) => {
+      if (!groupedItems[item.id]) {
+        groupedItems[item.id] = [];
+      }
+      groupedItems[item.id].push(item);
+    });
+
+    // Check whether any merge is possible
+    let hasPotentialMerge = false;
+    for (const id in groupedItems) {
+      if (groupedItems[id].length >= 2) {
+        hasPotentialMerge = true;
+        break;
+      }
+    }
+
+    if (!hasPotentialMerge) {
+      return { ok: true, merged: false, claimed };
+    }
+
+    const isLevel8OrAbove =
+      infoRes.mergeBox.taskMap &&
+      infoRes.mergeBox.taskMap["251212208"] &&
+      infoRes.mergeBox.taskMap["251212208"] !== 0;
+
+    if (isLevel8OrAbove) {
+      // Level 8+: one server-side auto-merge call handles the whole board
+      // Only report progress when the call actually succeeds.
+      try {
+        await tokenStore.sendMessageWithPromise(
+          tokenId,
+          "mergebox_automergeitem",
+          { actType: 1 },
+          10000,
+        );
+        await new Promise((res) => setTimeout(res, 1500));
+        return { ok: true, merged: true, claimed };
+      } catch (error) {
+        return {
+          ...failed,
+          claimed,
+          unavailable: isPermanentSkipError(error),
+          error: `自动合成失败: ${error?.message || error}`,
+        };
+      }
+    }
+
+    // Below level 8: merge pairs client-side
+    let merged = false;
+    for (const id in groupedItems) {
+      if (shouldStop.value) break;
+      const group = groupedItems[id];
+      // Merge two at a time
+      while (group.length >= 2) {
+        if (shouldStop.value) break;
+        const source = group.shift();
+        const target = group.shift();
+
+        // Only count successful merges so the caller's dead-loop guard
+        // reflects real server-side grid progress.
+        try {
+          await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "mergebox_mergeitem",
+            {
+              actType: 1,
+              sourcePos: { gridX: source.x, gridY: source.y },
+              targetPos: { gridX: target.x, gridY: target.y },
+            },
+            1000,
+          );
+          merged = true;
+        } catch (error) {
+          return {
+            ...failed,
+            merged,
+            claimed,
+            unavailable: isPermanentSkipError(error),
+            error: `合成物品失败: ${error?.message || error}`,
+          };
+        }
+        await new Promise((res) => setTimeout(res, 300));
+      }
+    }
+
+    return { ok: true, merged, claimed };
+  };
+
   /**
    * 批量合成
    */
@@ -1181,6 +1431,7 @@ export function createTasksTower(deps) {
       if (shouldStop.value) return;
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -1189,7 +1440,9 @@ export function createTasksTower(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         let loopCount = 0;
         const MAX_LOOPS = 20;
@@ -1197,112 +1450,18 @@ export function createTasksTower(deps) {
         while (loopCount < MAX_LOOPS && !shouldStop.value) {
           loopCount++;
 
-          // 获取当前信息
-          const infoRes = await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "mergebox_getinfo",
-            { actType: 1 },
-            5000,
-          );
+          // One round: claim level rewards + merge same-id pairs
+          const round = await runMergeRound(tokenId, token.name);
+          if (shouldStop.value) break;
 
-          if (!infoRes || !infoRes.mergeBox) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 返回数据缺少 mergeBox`,
-              type: "warning",
-            });
-            break;
+          // Board state could not be read: surface it as a task failure
+          // instead of disguising it as "nothing to merge".
+          if (!round.ok) {
+            throw new Error(round.error || "合成操作失败");
           }
 
-          // 领取合成奖励
-          if (infoRes.mergeBox.taskMap) {
-            const taskMap = infoRes.mergeBox.taskMap;
-            const taskClaimMap = infoRes.mergeBox.taskClaimMap || {};
-
-            const rewardMapping = {
-              2: { name: "短裙手套", reward: "10随机红色碎片" },
-              3: { name: "拽拽菜篮", reward: "2黄金鱼竿" },
-              4: { name: "狂野菜板", reward: "2招募令" },
-              5: { name: "大胃锅", reward: "2珍珠" },
-              6: { name: "幽影茶壶", reward: "5皮肤币" },
-              7: { name: "愤怒面包机", reward: "2珍珠" },
-              8: { name: "惊讶榨汁机", reward: "1四圣宝珠碎片" },
-              9: { name: "动感电饭锅", reward: "5000白玉" },
-              10: { name: "迅捷烤炉", reward: "12珍珠" },
-              11: { name: "至尊打蛋机", reward: "15彩玉" },
-              12: { name: "完美烤炉", reward: "24珍珠" },
-            };
-
-            for (const taskId in taskMap) {
-              if (shouldStop.value) break;
-              if (taskMap[taskId] !== 0 && !taskClaimMap[taskId]) {
-                await tokenStore
-                  .sendMessageWithPromise(
-                    tokenId,
-                    "mergebox_claimmergeprogress",
-                    { actType: 1, taskId: Number.parseInt(taskId) },
-                    2000,
-                  )
-                  .catch(() => {});
-
-                const idStr = String(taskId);
-                const lastTwo = Number.parseInt(idStr.slice(-2));
-                const taskInfo = rewardMapping[lastTwo];
-                const taskDesc = taskInfo
-                  ? `${lastTwo}级 ${taskInfo.reward ? ` 奖励${taskInfo.reward}` : ""}`
-                  : `任务${taskId}`;
-
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 领取合成奖励: ${taskDesc}`,
-                  type: "success",
-                });
-                await new Promise((res) => setTimeout(res, 500));
-              }
-            }
-          }
-
-          // 解析 gridMap
-          const gridMap = infoRes.mergeBox.gridMap || {};
-          const items = [];
-
-          // 收集所有 gridConfId === 0 的物品
-          for (const xStr in gridMap) {
-            for (const yStr in gridMap[xStr]) {
-              const item = gridMap[xStr][yStr];
-              if (
-                isSameGameValue(item.gridConfId, 0) &&
-                item.gridItemId > 0 &&
-                !item.isLock
-              ) {
-                items.push({
-                  x: Number.parseInt(xStr),
-                  y: Number.parseInt(yStr),
-                  id: item.gridItemId,
-                });
-              }
-            }
-          }
-
-          // 按 gridItemId 分组
-          const groupedItems = {};
-          items.forEach((item) => {
-            if (!groupedItems[item.id]) {
-              groupedItems[item.id] = [];
-            }
-            groupedItems[item.id].push(item);
-          });
-
-          // 检查是否有可合成项
-          let hasPotentialMerge = false;
-          for (const id in groupedItems) {
-            if (groupedItems[id].length >= 2) {
-              hasPotentialMerge = true;
-              break;
-            }
-          }
-
-          if (!hasPotentialMerge) {
+          // Nothing claimed and nothing merged -> nothing left to do
+          if (!round.merged && !round.claimed) {
             if (loopCount === 1) {
               addLog({
                 time: new Date().toLocaleTimeString(),
@@ -1313,69 +1472,32 @@ export function createTasksTower(deps) {
             break;
           }
 
-          const isLevel8OrAbove =
-            infoRes.mergeBox.taskMap &&
-            infoRes.mergeBox.taskMap["251212208"] &&
-            infoRes.mergeBox.taskMap["251212208"] !== 0;
-
-          if (isLevel8OrAbove) {
-            // 8级以上使用智能合成
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "mergebox_automergeitem",
-              { actType: 1 },
-              10000,
-            );
-            await new Promise((res) => setTimeout(res, 1500));
-          } else {
-            // 8级以下手动合成
-            for (const id in groupedItems) {
-              if (shouldStop.value) break;
-              const group = groupedItems[id];
-              // 两两合成
-              while (group.length >= 2) {
-                if (shouldStop.value) break;
-                const source = group.shift();
-                const target = group.shift();
-
-                await tokenStore
-                  .sendMessageWithPromise(
-                    tokenId,
-                    "mergebox_mergeitem",
-                    {
-                      actType: 1,
-                      sourcePos: { gridX: source.x, gridY: source.y },
-                      targetPos: { gridX: target.x, gridY: target.y },
-                    },
-                    1000,
-                  )
-                  .catch(() => {});
-                await new Promise((res) => setTimeout(res, 300));
-              }
-            }
-          }
-
-          // 继续下一轮循环
+          // Continue to the next round
           await new Promise((res) => setTimeout(res, 500));
         }
 
-        tokenStatus.value[tokenId] = "completed";
+        tokenStatus.value[tokenId] = shouldStop.value ? "stopped" : "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 一键合成完成 ===`,
-          type: "success",
+          message: `=== ${token.name} 一键合成${shouldStop.value ? "已停止" : "完成"} ===`,
+          type: shouldStop.value ? "warning" : "success",
         });
       } catch (error) {
         console.error(error);
-        tokenStatus.value[tokenId] = "failed";
+        tokenStatus.value[tokenId] = shouldStop.value ? "stopped" : "failed";
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${token.name} 一键合成失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${token.name} 断开连接`,
@@ -1387,7 +1509,441 @@ export function createTasksTower(deps) {
     await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量一键合成结束");
+    if (shouldStop.value) message.info("批量一键合成已停止");
+    else if (
+      selectedTokens.value.some((id) => tokenStatus.value[id] === "failed")
+    )
+      message.warning("批量一键合成结束，部分账号失败，请查看日志");
+    else message.success("批量一键合成结束");
+  };
+
+  /**
+   * 一键怪异塔领取+使用+合成（组合任务）
+   *
+   * Full pipeline per token:
+   * 1. claim free merge-box items (freeEnergy),
+   * 2. loop: use keys (mergebox_openbox) until keys run out or the grid is
+   *    full (server error 12300040), then run one merge round to free slots,
+   *    then claim the cumulative-cost reward; repeat while keys remain,
+   * 3. final summary log.
+   *
+   * Guards: consecutive rounds without any successful open and without real
+   * merge progress abort the task; unreadable board state is retried; a hard
+   * cap on outer iterations bounds the whole run; a "module not open" server
+   * error (200160) skips the token immediately without retrying, and the token
+   * is marked completed rather than failed.
+   */
+  const batchUseAndMergeItems = async () => {
+    if (selectedTokens.value.length === 0) return;
+    isRunning.value = true;
+    shouldStop.value = false;
+
+    selectedTokens.value.forEach((id) => {
+      tokenStatus.value[id] = "waiting";
+    });
+
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+      if (shouldStop.value) return;
+      tokenStatus.value[tokenId] = "running";
+      const token = tokens.value.find((t) => t.id === tokenId);
+      let ownsSlot = false;
+
+      try {
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `=== 开始怪异塔领取+使用+合成: ${token.name} ===`,
+          type: "info",
+        });
+
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
+        if (shouldStop.value) {
+          tokenStatus.value[tokenId] = "stopped";
+          return;
+        }
+
+        // ---- Step 1: claim free merge-box items (best-effort) ----
+        try {
+          const freeRes = await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "mergebox_getinfo",
+            { actType: 1 },
+            5000,
+          );
+          if (shouldStop.value) {
+            tokenStatus.value[tokenId] = "stopped";
+            return;
+          }
+          const freeEnergy = freeRes?.mergeBox?.freeEnergy || 0;
+          if (freeEnergy > 0) {
+            const claimRes = await tokenStore
+              .sendMessageWithPromise(
+                tokenId,
+                "mergebox_claimfreeenergy",
+                { actType: 1 },
+                5000,
+              )
+              .catch(() => null);
+            if (claimRes !== null) {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 领取免费道具 ${freeEnergy} 个`,
+                type: "success",
+              });
+            }
+          } else {
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 暂无免费道具可领取`,
+              type: "info",
+            });
+          }
+        } catch {
+          // Free-item claim is best-effort; the main loop re-fetches state
+          // anyway, so a transient failure here should not abort the run.
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${token.name} 查询免费道具失败，继续主流程`,
+            type: "warning",
+          });
+        }
+
+        // ---- Step 2: use/merge main loop ----
+        let totalUsed = 0;
+        let mergeRounds = 0;
+        let consecutiveErrors = 0;
+        let failedMergeRounds = 0;
+        let stallRounds = 0; // consecutive rounds with zero successful opens
+        const MAX_ROUNDS = 50;
+        const MAX_CONSECUTIVE_ERRORS = 3;
+        let aborted = false;
+        let skipped = false; // module not open for this role -> skip gracefully
+        let costRewardClaimed = false;
+
+        while (!shouldStop.value && !aborted) {
+          if (mergeRounds >= MAX_ROUNDS) {
+            aborted = true;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 已达最大轮次 ${MAX_ROUNDS}，仍有操作待继续`,
+              type: "warning",
+            });
+            break;
+          }
+          // Re-fetch remaining keys every round: claiming free items and
+          // merging may both change lotteryLeftCnt server-side.
+          let lotteryLeftCnt = 0;
+          try {
+            const towerInfoRes = await tokenStore.sendMessageWithPromise(
+              tokenId,
+              "evotower_getinfo",
+              {},
+              5000,
+            );
+            if (!towerInfoRes?.evoTower) {
+              throw new Error("返回数据缺少 evoTower");
+            }
+            lotteryLeftCnt = towerInfoRes?.evoTower?.lotteryLeftCnt || 0;
+            consecutiveErrors = 0;
+          } catch (err) {
+            // Module not open for this role: skip immediately, no retry.
+            if (isPermanentSkipError(err)) {
+              skipped = true;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 怪异塔模块未开启，跳过该账号`,
+                type: "warning",
+              });
+              break;
+            }
+            // Treat info fetch like openbox: retry, abort after repeated failures
+            consecutiveErrors++;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 获取怪异塔信息失败(${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}): ${err?.message || err}`,
+              type: "error",
+            });
+            if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+              aborted = true;
+              break;
+            }
+            await new Promise((res) => setTimeout(res, 500));
+            continue;
+          }
+
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${token.name} 第 ${mergeRounds + 1} 轮，剩余钥匙 ${lotteryLeftCnt}`,
+            type: "info",
+          });
+
+          // Inner loop: use keys until exhausted or grid full
+          let usedThisRound = 0;
+          let costTotalCnt = null; // fetched lazily for pos selection
+          let openFailed = false; // an openbox call failed this round
+          let gridFullThisRound = false; // server reported 12300040 this round
+
+          while (lotteryLeftCnt > 0 && !shouldStop.value) {
+            // Fetch cumulative use count once per round for pos selection
+            if (costTotalCnt === null) {
+              try {
+                const infoRes = await tokenStore.sendMessageWithPromise(
+                  tokenId,
+                  "mergebox_getinfo",
+                  { actType: 1 },
+                  5000,
+                );
+                if (!infoRes?.mergeBox) {
+                  throw new Error("返回数据缺少 mergeBox");
+                }
+                costTotalCnt = infoRes?.mergeBox?.costTotalCnt || 0;
+              } catch (err) {
+                // Module not open for this role: skip immediately, no retry.
+                if (isPermanentSkipError(err)) {
+                  skipped = true;
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${token.name} 合成模块未开启，跳过该账号`,
+                    type: "warning",
+                  });
+                  break;
+                }
+                consecutiveErrors++;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 获取活动信息失败(${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}): ${err?.message || err}`,
+                  type: "error",
+                });
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                  aborted = true;
+                  break;
+                }
+                await new Promise((res) => setTimeout(res, 500));
+                continue;
+              }
+            }
+
+            if (shouldStop.value) break;
+
+            // Hard-coded open positions, same as batchUseItems
+            let pos = {};
+            if (costTotalCnt < 2) {
+              pos = { gridX: 4, gridY: 5 };
+            } else if (costTotalCnt < 102) {
+              pos = { gridX: 7, gridY: 3 };
+            } else {
+              pos = { gridX: 6, gridY: 3 };
+            }
+
+            try {
+              await tokenStore.sendMessageWithPromise(
+                tokenId,
+                "mergebox_openbox",
+                { actType: 1, pos },
+                5000,
+              );
+              costTotalCnt++;
+              lotteryLeftCnt--;
+              totalUsed++;
+              usedThisRound++;
+              consecutiveErrors = 0;
+              openFailed = false;
+              await new Promise((res) => setTimeout(res, 500));
+            } catch (err) {
+              // Module not open for this role: skip immediately, no retry.
+              if (isPermanentSkipError(err)) {
+                skipped = true;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 合成模块未开启，跳过该账号`,
+                  type: "warning",
+                });
+                break;
+              }
+              const msg = String(err?.message || err);
+              openFailed = true;
+              if (msg.includes("12300040")) {
+                // Grid full: leave the inner loop so the merge round can
+                // free slots, then retry.
+                gridFullThisRound = true;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 棋盘已满，执行合成腾位`,
+                  type: "warning",
+                });
+                break;
+              }
+              // Any other failure may also be slot-related, so merge first and
+              // retry. The stall counter bounds repeated failures.
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 使用道具失败，合成后重试: ${msg}`,
+                type: "error",
+              });
+              break;
+            }
+          }
+
+          if (aborted || skipped || shouldStop.value) break;
+
+          // Merge round: claim level rewards + free grid slots
+          mergeRounds++;
+          const round = await runMergeRound(tokenId, token.name);
+          if (shouldStop.value) break;
+
+          // Module closed: skip this token instead of retrying.
+          if (round.unavailable) {
+            skipped = true;
+            break;
+          }
+
+          // Reading/merging failure is not an empty board. Retry from fresh
+          // state, with a separate counter not reset by tower-info success.
+          if (!round.ok) {
+            failedMergeRounds++;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 合成轮失败(${failedMergeRounds}/${MAX_CONSECUTIVE_ERRORS}): ${round.error}`,
+              type: "error",
+            });
+            if (failedMergeRounds >= MAX_CONSECUTIVE_ERRORS) {
+              aborted = true;
+              break;
+            }
+            await new Promise((res) => setTimeout(res, 500));
+            continue;
+          }
+          failedMergeRounds = 0;
+
+          stallRounds = usedThisRound > 0 || round.merged ? 0 : stallRounds + 1;
+
+          // Claim cumulative-cost reward (idempotent, ignore failures).
+          // Always send the request — later rounds may unlock new milestones —
+          // but log only the first success to avoid per-round noise.
+          const costRes = await tokenStore
+            .sendMessageWithPromise(
+              tokenId,
+              "mergebox_claimcostprogress",
+              { actType: 1 },
+              5000,
+            )
+            .catch(() => null);
+          if (costRes !== null && !costRewardClaimed) {
+            costRewardClaimed = true;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 已领取累计消耗奖励`,
+              type: "success",
+            });
+          }
+          if (shouldStop.value) break;
+
+          // Opportunistic: claim newly regenerated free items
+          let toppedUp = false;
+          try {
+            const freeCheck = await tokenStore.sendMessageWithPromise(
+              tokenId,
+              "mergebox_getinfo",
+              { actType: 1 },
+              5000,
+            );
+            if (shouldStop.value) break;
+            if ((freeCheck?.mergeBox?.freeEnergy || 0) > 0) {
+              await tokenStore.sendMessageWithPromise(
+                tokenId,
+                "mergebox_claimfreeenergy",
+                { actType: 1 },
+                5000,
+              );
+              toppedUp = true;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 补领免费道具 ${freeCheck.mergeBox.freeEnergy} 个`,
+                type: "success",
+              });
+            }
+          } catch {
+            // Free-item top-up is best-effort; ignore failures
+          }
+
+          if (shouldStop.value) break;
+
+          // Settle rewards before exiting, even when no keys remain.
+          if (usedThisRound === 0 && !round.merged) {
+            if (!openFailed && !round.claimed && !toppedUp) break;
+            if (openFailed && stallRounds >= MAX_CONSECUTIVE_ERRORS) {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: gridFullThisRound
+                  ? `${token.name} 棋盘已满且连续 ${stallRounds} 轮无合成进展，停止任务`
+                  : `${token.name} 连续 ${stallRounds} 轮无法使用道具且合成无进展，停止任务`,
+                type: "error",
+              });
+              aborted = true;
+              break;
+            }
+          }
+
+          await new Promise((res) => setTimeout(res, 500));
+        }
+
+        if (shouldStop.value) {
+          tokenStatus.value[tokenId] = "stopped";
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `=== ${token.name} 怪异塔任务已停止: 使用钥匙 ${totalUsed} 个，合成 ${mergeRounds} 轮 ===`,
+            type: "warning",
+          });
+        } else if (skipped) {
+          // Module not open: mark completed (skipped) instead of failed.
+          tokenStatus.value[tokenId] = "completed";
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `=== ${token.name} 怪异塔模块未开启，已跳过 ===`,
+            type: "warning",
+          });
+        } else {
+          tokenStatus.value[tokenId] = aborted ? "failed" : "completed";
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `=== ${token.name} 怪异塔领取+使用+合成${aborted ? "未完成" : "完成"}: 使用钥匙 ${totalUsed} 个，合成 ${mergeRounds} 轮 ===`,
+            type: aborted ? "error" : "success",
+          });
+        }
+      } catch (error) {
+        console.error(error);
+        tokenStatus.value[tokenId] = shouldStop.value ? "stopped" : "failed";
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 怪异塔领取+使用+合成失败: ${error.message || "未知错误"}`,
+          type: "error",
+        });
+      } finally {
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 断开连接`,
+          type: "info",
+        });
+      }
+    });
+
+    await Promise.all(taskPromises);
+    isRunning.value = false;
+    currentRunningTokenId.value = null;
+    if (shouldStop.value) message.info("批量怪异塔任务已停止");
+    else if (
+      selectedTokens.value.some((id) => tokenStatus.value[id] === "failed")
+    )
+      message.warning("批量怪异塔任务结束，部分账号未完成，请查看日志");
+    else message.success("批量怪异塔领取+使用+合成结束");
   };
 
   return {
@@ -1397,6 +1953,7 @@ export function createTasksTower(deps) {
     skinChallenge,
     batchUseItems,
     batchMergeItems,
+    batchUseAndMergeItems,
   };
 }
 
